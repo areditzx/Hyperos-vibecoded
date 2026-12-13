@@ -1,0 +1,1787 @@
+<!DOCTYPE html>
+<html lang="pt-PT">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Simulador Xiaomi HyperOS 4</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <style>
+        /* Full-viewport locked canvas without scrollbars, text selection, or browser callouts */
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+            -webkit-tap-highlight-color: transparent;
+            -webkit-touch-callout: none;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+
+        html, body {
+            width: 100vw;
+            height: 100vh;
+            overflow: hidden;
+            background-color: #080C16;
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            touch-action: none;
+        }
+
+        #osCanvas {
+            display: block;
+            width: 100vw;
+            height: 100vh;
+            background-color: #080C16;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="osCanvas"></canvas>
+
+    <script>
+        (function () {
+            'use strict';
+
+            // Primary full-screen canvas and 2D context
+            const canvas = document.getElementById('osCanvas');
+            const ctx = canvas ? canvas.getContext('2d', { alpha: false }) : null;
+
+            // Offscreen buffer used strictly when active transitions apply Gaussian blur to the home screen
+            const blurCanvas = document.createElement('canvas');
+            const blurCtx = blurCanvas ? blurCanvas.getContext('2d', { alpha: false }) : null;
+
+            // Simulation state and tunable animation parameters
+            const state = {
+                width: 390,
+                height: 844,
+                dpr: 1,
+                speed: 1.0,              // 1.0, 0.5, 0.2
+                stretchAmount: 1.0,      // 0.0 .. 1.8
+                maxBlur: 28,             // 0 .. 44 px
+                stiffness: 285,          // Spring stiffness (N/m)
+                damping: 24,             // Spring damping coefficient
+                closeStretchDelay: 0.58, // Delay before downward elongation during close (~58%..92%)
+                borderRoundness: 1.0,    // 0.0 .. 1.5 (0% .. 150%) corner radius scale for grid/animating surfaces
+                originSwitch: true,      // Allow quick app switching / closing without bottom bar
+                nextZ: 10,
+                apps: [],                // Active/animating app instances
+                drag: {
+                    active: false,
+                    instance: null,
+                    startX: 0,
+                    startY: 0,
+                    offsetX: 0,
+                    offsetY: 0,
+                    velX: 0,
+                    velY: 0
+                },
+                pointer: {
+                    active: false,
+                    id: null,
+                    startX: 0,
+                    startY: 0,
+                    lastX: 0,
+                    lastY: 0,
+                    startTime: 0,
+                    moved: false,
+                    controlHit: null
+                },
+                lastTime: 0
+            };
+
+            // App catalogue (20 grid apps + 4 dock apps) in Portuguese (Portugal)
+            const APP_CATALOG = [
+                // Row 0
+                { id: 'wallet', label: 'Carteira', c1: '#38E4FF', c2: '#16B3E3', glyph: 'wallet', grid: [0, 0] },
+                { id: 'gallery', label: 'Galeria', c1: '#FFB830', c2: '#F07418', glyph: 'gallery', grid: [0, 1] },
+                { id: 'camera', label: 'Câmara', c1: '#343A46', c2: '#1A1F29', glyph: 'camera', grid: [0, 2] },
+                { id: 'settings', label: 'Configurações', c1: '#7E8A97', c2: '#525E6B', glyph: 'settings', grid: [0, 3] },
+
+                // Row 1
+                { id: 'music', label: 'Música', c1: '#FF5E7E', c2: '#E02950', glyph: 'music', grid: [1, 0] },
+                { id: 'clock', label: 'Relógio', c1: '#7C83FD', c2: '#5159E8', glyph: 'clock', grid: [1, 1] },
+                { id: 'messages', label: 'Mensagens', c1: '#38D4E0', c2: '#1896C9', glyph: 'messages', grid: [1, 2] },
+                { id: 'weather', label: 'Tempo', c1: '#5EC8FF', c2: '#2587E6', glyph: 'weather', grid: [1, 3] },
+
+                // Row 2
+                { id: 'notes', label: 'Notas', c1: '#FFD43B', c2: '#F09B00', glyph: 'notes', grid: [2, 0] },
+                { id: 'files', label: 'Arquivos', c1: '#F59F00', c2: '#D46600', glyph: 'files', grid: [2, 1] },
+                { id: 'security', label: 'Segurança', c1: '#38D9A9', c2: '#119C6B', glyph: 'security', grid: [2, 2] },
+                { id: 'browser', label: 'Navegador', c1: '#4DABF7', c2: '#1E6FD4', glyph: [2, 3] },
+
+                // Row 3
+                { id: 'phone', label: 'Telefone', c1: '#40C057', c2: '#1F8737', glyph: 'phone', grid: [3, 0] },
+                { id: 'calculator', label: 'Calculadora', c1: '#FF922B', c2: '#E35509', glyph: 'calculator', grid: [3, 1] },
+                { id: 'themes', label: 'Temas', c1: '#B197FC', c2: '#7E57F5', glyph: 'themes', grid: [3, 2] },
+                { id: 'store', label: 'Play Store', c1: '#4ADE80', c2: '#159E47', glyph: 'store', grid: [3, 3] },
+
+                // Row 4
+                { id: 'recorder', label: 'Gravador', c1: '#F783AC', c2: '#D12F68', glyph: 'recorder', grid: [4, 0] },
+                { id: 'compass', label: 'Bússola', c1: '#4C9AFF', c2: '#1B6CD6', glyph: 'compass', grid: [4, 1] },
+                { id: 'scanner', label: 'Scanner', c1: '#94D82D', c2: '#62A30D', glyph: 'scanner', grid: [4, 2] },
+                { id: 'cloud', label: 'Mi Cloud', c1: '#74C0FC', c2: '#2D92EB', glyph: 'cloud', grid: [4, 3] },
+
+                // Bottom dock (4 apps)
+                { id: 'dock_phone', label: 'Telefone', c1: '#40C057', c2: '#1F8737', glyph: 'phone', dock: 0 },
+                { id: 'dock_messages', label: 'Mensagens', c1: '#38D4E0', c2: '#1896C9', glyph: 'messages', dock: 1 },
+                { id: 'dock_browser', label: 'Navegador', c1: '#4DABF7', c2: '#1E6FD4', glyph: 'browser', dock: 2 },
+                { id: 'dock_wallet', label: 'Carteira', c1: '#38E4FF', c2: '#16B3E3', glyph: 'wallet', dock: 3 }
+            ];
+
+            // Computed geometry for grid icons, dock icons, bottom bar, and Configurações controls
+            const geom = {
+                iconSize: 60,
+                iconRadius: 16,
+                gridMap: new Map(),
+                dockMap: new Map(),
+                bar: { x: 0, y: 0, w: 134, h: 6 },
+                controls: []
+            };
+
+            /**
+             * Resolves safe positive viewport dimensions and devicePixelRatio (capped at 2).
+             */
+            function syncViewport() {
+                if (!canvas || !ctx) return;
+
+                const rect = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : null;
+                const rawW = (rect && rect.width > 0) ? rect.width : (window.innerWidth || document.documentElement.clientWidth || 390);
+                const rawH = (rect && rect.height > 0) ? rect.height : (window.innerHeight || document.documentElement.clientHeight || 844);
+
+                const w = Math.max(260, Math.round(rawW));
+                const h = Math.max(420, Math.round(rawH));
+                const dpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+
+                const pxW = Math.max(1, Math.round(w * dpr));
+                const pxH = Math.max(1, Math.round(h * dpr));
+
+                if (canvas.width !== pxW || canvas.height !== pxH || state.width !== w || state.height !== h || state.dpr !== dpr) {
+                    canvas.width = pxW;
+                    canvas.height = pxH;
+                    state.width = w;
+                    state.height = h;
+                    state.dpr = dpr;
+                    computeGeometry(w, h);
+                }
+            }
+
+            /**
+             * Computes responsive grid, dock, and gesture pill metrics with clean spacing.
+             */
+            function computeGeometry(w, h) {
+                geom.gridMap.clear();
+                geom.dockMap.clear();
+
+                const sidePad = Math.max(20, Math.min(34, w * 0.062));
+                const usableW = w - sidePad * 2;
+                const cols = 4;
+                const rows = 5;
+                const colW = usableW / cols;
+
+                const iconSize = Math.max(46, Math.min(62, Math.floor(colW * 0.72), Math.floor(h * 0.072)));
+                const iconRadius = Math.round(iconSize * 0.27);
+                geom.iconSize = iconSize;
+                geom.iconRadius = iconRadius;
+
+                const topStart = Math.max(178, Math.min(242, h * 0.242));
+                const dockH = Math.max(74, Math.min(88, h * 0.102));
+                const barBottom = Math.max(10, Math.round(h * 0.014));
+                const barH = 6;
+                const barW = Math.min(134, Math.round(w * 0.34));
+                geom.bar = {
+                    x: (w - barW) / 2,
+                    y: h - barBottom - barH,
+                    w: barW,
+                    h: barH
+                };
+
+                const dockY = geom.bar.y - 16 - dockH;
+                const gridBottom = dockY - 18;
+                const rowStep = Math.max(58, (gridBottom - topStart) / rows);
+
+                for (const item of APP_CATALOG) {
+                    if (item.grid) {
+                        const [r, c] = item.grid;
+                        const cx = sidePad + colW * (c + 0.5);
+                        const cy = topStart + rowStep * (r + 0.42);
+                        geom.gridMap.set(item.id, {
+                            x: cx - iconSize / 2,
+                            y: cy - iconSize / 2,
+                            w: iconSize,
+                            h: iconSize,
+                            cx,
+                            cy,
+                            isDock: false
+                        });
+                    } else if (typeof item.dock === 'number') {
+                        const dockPad = Math.max(14, sidePad * 0.55);
+                        const dockW = w - dockPad * 2;
+                        const slotW = dockW / 4;
+                        const cx = dockPad + slotW * (item.dock + 0.5);
+                        const cy = dockY + dockH / 2;
+                        geom.dockMap.set(item.id, {
+                            x: cx - iconSize / 2,
+                            y: cy - iconSize / 2,
+                            w: iconSize,
+                            h: iconSize,
+                            cx,
+                            cy,
+                            isDock: true
+                        });
+                    }
+                }
+            }
+
+            /**
+             * Computes the animation corner radius for an app instance:
+             * - Dock apps (isDock === true): explicitly crisp square/near-square (0px..10px, ~4px at 100% borderRoundness),
+             *   never multiplied by large squircle factors.
+             * - Grid apps (isDock === false): rounded squircle (26px..44px scaled by borderRoundness) flattening toward 0px at p -> 1.
+             */
+            function computeAppCornerRadius(inst, easedProgress, isDockApp) {
+                const rawP = Math.max(0, Math.min(1, easedProgress));
+                if (isDockApp) {
+                    const squareBase = 4 * state.borderRoundness;
+                    const clampedSquare = Math.max(0, Math.min(10, squareBase));
+                    return clampedSquare * (1 - rawP);
+                }
+
+                const baseRounded = 34 * state.borderRoundness;
+                const clampedRounded = Math.max(0, Math.min(46, baseRounded));
+                return clampedRounded * (1 - Math.pow(rawP, 1.15));
+            }
+
+            /**
+             * Helper for rounded rectangle paths.
+             */
+            function roundRect(targetCtx, x, y, w, h, r) {
+                const rad = Math.max(0, Math.min(r, Math.abs(w) / 2, Math.abs(h) / 2));
+                targetCtx.beginPath();
+                targetCtx.moveTo(x + rad, y);
+                targetCtx.lineTo(x + w - rad, y);
+                targetCtx.quadraticCurveTo(x + w, y, x + w, y + rad);
+                targetCtx.lineTo(x + w, y + h - rad);
+                targetCtx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+                targetCtx.lineTo(x + rad, y + h);
+                targetCtx.quadraticCurveTo(x, y + h, x, y + h - rad);
+                targetCtx.lineTo(x, y + rad);
+                targetCtx.quadraticCurveTo(x, y, x + rad, y);
+                targetCtx.closePath();
+            }
+
+            /**
+             * Traces a plump capsule/pill silhouette that anchors near the top edge (or bottom edge for dock icons)
+             * and stretches downward into a rounded pill before expanding full screen.
+             */
+            function traceDownwardCapsule(targetCtx, cx, cy, baseW, baseH, cornerRad, stretchFactor, anchorTop, isSquareDock) {
+                const extraDown = Math.max(0, (stretchFactor - 1) * baseH);
+                let top = cy - baseH / 2;
+                let bottom = cy + baseH / 2;
+
+                if (anchorTop) {
+                    top = cy - baseH * 0.45;
+                    bottom = top + baseH + extraDown;
+                } else {
+                    bottom = cy + baseH * 0.45;
+                    top = bottom - baseH - extraDown;
+                }
+
+                const left = cx - baseW / 2;
+                const right = cx + baseW / 2;
+                const totalH = Math.max(8, bottom - top);
+                const r = Math.max(0, Math.min(cornerRad, baseW * 0.48, totalH * 0.48));
+
+                if (isSquareDock || r <= 0.25) {
+                    roundRect(targetCtx, left, top, baseW, totalH, r);
+                    return { left, top, right, bottom, width: baseW, height: totalH };
+                }
+
+                const bulge = anchorTop ? Math.min(4.5, extraDown * 0.08) : 0;
+                const midY = (top + bottom) * 0.5;
+
+                targetCtx.beginPath();
+                targetCtx.moveTo(left + r, top);
+                targetCtx.lineTo(right - r, top);
+                targetCtx.quadraticCurveTo(right, top, right, top + r);
+
+                targetCtx.bezierCurveTo(
+                    right,
+                    midY - totalH * 0.08,
+                    right + bulge,
+                    bottom - r - totalH * 0.12,
+                    right,
+                    bottom - r
+                );
+
+                targetCtx.quadraticCurveTo(right, bottom, right - r, bottom);
+                targetCtx.lineTo(left + r, bottom);
+                targetCtx.quadraticCurveTo(left, bottom, left, bottom - r);
+
+                targetCtx.bezierCurveTo(
+                    left - bulge,
+                    bottom - r - totalH * 0.12,
+                    left,
+                    midY - totalH * 0.08,
+                    left,
+                    top + r
+                );
+
+                targetCtx.quadraticCurveTo(left, top, left + r, top);
+                targetCtx.closePath();
+
+                return { left, top, right, bottom, width: baseW, height: totalH };
+            }
+
+            /**
+             * Draws a distinct vector glyph for each app in the grid and dock.
+             */
+            function drawGlyph(targetCtx, glyph, cx, cy, size) {
+                const s = size;
+                targetCtx.save();
+                targetCtx.translate(cx, cy);
+                targetCtx.lineCap = 'round';
+                targetCtx.lineJoin = 'round';
+
+                switch (glyph) {
+                    case 'wallet': {
+                        const w = s * 0.62;
+                        const h = s * 0.42;
+                        roundRect(targetCtx, -w / 2, -h / 2 + s * 0.04, w, h, s * 0.08);
+                        targetCtx.fillStyle = '#FFFFFF';
+                        targetCtx.fill();
+
+                        targetCtx.fillStyle = '#FFD43B';
+                        roundRect(targetCtx, -w * 0.36, -h / 2 - s * 0.03, w * 0.72, h * 0.24, s * 0.03);
+                        targetCtx.fill();
+
+                        targetCtx.fillStyle = '#FF6B6B';
+                        roundRect(targetCtx, -w * 0.31, -h / 2 - s * 0.06, w * 0.62, h * 0.18, s * 0.03);
+                        targetCtx.fill();
+
+                        targetCtx.strokeStyle = '#16B3E3';
+                        targetCtx.lineWidth = Math.max(1.6, s * 0.042);
+                        targetCtx.beginPath();
+                        targetCtx.moveTo(-w * 0.43, h * 0.06);
+                        targetCtx.quadraticCurveTo(0, h * 0.22, w * 0.43, h * 0.06);
+                        targetCtx.stroke();
+                        break;
+                    }
+                    case 'gallery': {
+                        const w = s * 0.58;
+                        const h = s * 0.44;
+                        roundRect(targetCtx, -w / 2, -h / 2, w, h, s * 0.07);
+                        targetCtx.fillStyle = '#FFFFFF';
+                        targetCtx.fill();
+
+                        targetCtx.fillStyle = '#F59F00';
+                        targetCtx.beginPath();
+                        targetCtx.moveTo(-w * 0.38, h * 0.32);
+                        targetCtx.lineTo(-w * 0.1, -h * 0.06);
+                        targetCtx.lineTo(w * 0.12, h * 0.18);
+                        targetCtx.lineTo(w * 0.28, -h * 0.02);
+                        targetCtx.lineTo(w * 0.4, h * 0.32);
+                        targetCtx.closePath();
+                        targetCtx.fill();
+
+                        targetCtx.beginPath();
+                        targetCtx.arc(w * 0.22, -h * 0.22, s * 0.065, 0, Math.PI * 2);
+                        targetCtx.fill();
+                        break;
+                    }
+                    case 'camera': {
+                        const w = s * 0.58;
+                        const h = s * 0.42;
+                        roundRect(targetCtx, -w / 2, -h / 2 + s * 0.02, w, h, s * 0.09);
+                        targetCtx.fillStyle = '#E9ECEF';
+                        targetCtx.fill();
+
+                        targetCtx.beginPath();
+                        targetCtx.arc(0, s * 0.02, s * 0.135, 0, Math.PI * 2);
+                        targetCtx.fillStyle = '#1E293B';
+                        targetCtx.fill();
+
+                        targetCtx.beginPath();
+                        targetCtx.arc(0, s * 0.02, s * 0.065, 0, Math.PI * 2);
+                        targetCtx.fillStyle = '#38BDF8';
+                        targetCtx.fill();
+                        break;
+                    }
+                    case 'settings': {
+                        const rOuter = s * 0.30;
+                        const rInner = s * 0.105;
+                        const teeth = 8;
+                        targetCtx.fillStyle = '#FFFFFF';
+                        targetCtx.beginPath();
+                        for (let i = 0; i < teeth; i++) {
+                            const baseA = (i / teeth) * Math.PI * 2;
+                            const step = (Math.PI * 2) / teeth;
+                            const a1 = baseA;
+                            const a2 = baseA + step * 0.22;
+                            const a3 = baseA + step * 0.52;
+                            const a4 = baseA + step * 0.74;
+                            const rIn = rOuter * 0.74;
+                            if (i === 0) targetCtx.moveTo(Math.cos(a1) * rIn, Math.sin(a1) * rIn);
+                            else targetCtx.lineTo(Math.cos(a1) * rIn, Math.sin(a1) * rIn);
+                            targetCtx.lineTo(Math.cos(a2) * rOuter, Math.sin(a2) * rOuter);
+                            targetCtx.lineTo(Math.cos(a3) * rOuter, Math.sin(a3) * rOuter);
+                            targetCtx.lineTo(Math.cos(a4) * rIn, Math.sin(a4) * rIn);
+                        }
+                        targetCtx.closePath();
+                        targetCtx.fill();
+
+                        targetCtx.fillStyle = '#5E6A78';
+                        targetCtx.beginPath();
+                        targetCtx.arc(0, 0, rInner, 0, Math.PI * 2);
+                        targetCtx.fill();
+                        break;
+                    }
+                    case 'music': {
+                        targetCtx.fillStyle = '#FFFFFF';
+                        targetCtx.beginPath();
+                        targetCtx.arc(-s * 0.12, s * 0.14, s * 0.09, 0, Math.PI * 2);
+                        targetCtx.arc(s * 0.13, s * 0.09, s * 0.09, 0, Math.PI * 2);
+                        targetCtx.fill();
+
+                        targetCtx.strokeStyle = '#FFFFFF';
+                        targetCtx.lineWidth = Math.max(2.2, s * 0.055);
+                        targetCtx.beginPath();
+                        targetCtx.moveTo(-s * 0.03, s * 0.14);
+                        targetCtx.lineTo(-s * 0.03, -s * 0.16);
+                        targetCtx.lineTo(s * 0.22, -s * 0.21);
+                        targetCtx.lineTo(s * 0.22, s * 0.09);
+                        targetCtx.stroke();
+                        break;
+                    }
+                    case 'clock': {
+                        const r = s * 0.27;
+                        targetCtx.strokeStyle = '#FFFFFF';
+                        targetCtx.lineWidth = Math.max(2.2, s * 0.055);
+                        targetCtx.beginPath();
+                        targetCtx.arc(0, 0, r, 0, Math.PI * 2);
+                        targetCtx.stroke();
+
+                        targetCtx.beginPath();
+                        targetCtx.moveTo(0, 0);
+                        targetCtx.lineTo(0, -r * 0.56);
+                        targetCtx.moveTo(0, 0);
+                        targetCtx.lineTo(r * 0.42, r * 0.16);
+                        targetCtx.stroke();
+                        break;
+                    }
+                    case 'messages': {
+                        roundRect(targetCtx, -s * 0.28, -s * 0.22, s * 0.56, s * 0.42, s * 0.14);
+                        targetCtx.fillStyle = '#FFFFFF';
+                        targetCtx.fill();
+
+                        targetCtx.beginPath();
+                        targetCtx.moveTo(-s * 0.14, s * 0.18);
+                        targetCtx.lineTo(-s * 0.24, s * 0.28);
+                        targetCtx.lineTo(-s * 0.02, s * 0.19);
+                        targetCtx.closePath();
+                        targetCtx.fill();
+                        break;
+                    }
+                    case 'weather': {
+                        targetCtx.fillStyle = '#FFD43B';
+                        targetCtx.beginPath();
+                        targetCtx.arc(s * 0.12, -s * 0.09, s * 0.145, 0, Math.PI * 2);
+                        targetCtx.fill();
+
+                        targetCtx.fillStyle = '#FFFFFF';
+                        roundRect(targetCtx, -s * 0.27, -s * 0.02, s * 0.46, s * 0.22, s * 0.11);
+                        targetCtx.fill();
+                        targetCtx.beginPath();
+                        targetCtx.arc(-s * 0.08, -s * 0.05, s * 0.125, 0, Math.PI * 2);
+                        targetCtx.fill();
+                        break;
+                    }
+                    case 'notes': {
+                        roundRect(targetCtx, -s * 0.23, -s * 0.27, s * 0.46, s * 0.54, s * 0.07);
+                        targetCtx.fillStyle = '#FFFFFF';
+                        targetCtx.fill();
+
+                        targetCtx.strokeStyle = '#F09B00';
+                        targetCtx.lineWidth = Math.max(1.8, s * 0.042);
+                        targetCtx.beginPath();
+                        targetCtx.moveTo(-s * 0.12, -s * 0.09);
+                        targetCtx.lineTo(s * 0.12, -s * 0.09);
+                        targetCtx.moveTo(-s * 0.12, s * 0.02);
+                        targetCtx.lineTo(s * 0.12, s * 0.02);
+                        targetCtx.moveTo(-s * 0.12, s * 0.13);
+                        targetCtx.lineTo(s * 0.04, s * 0.13);
+                        targetCtx.stroke();
+                        break;
+                    }
+                    case 'files': {
+                        roundRect(targetCtx, -s * 0.29, -s * 0.18, s * 0.58, s * 0.38, s * 0.07);
+                        targetCtx.fillStyle = '#FFE8A3';
+                        targetCtx.fill();
+                        roundRect(targetCtx, -s * 0.29, -s * 0.12, s * 0.58, s * 0.32, s * 0.07);
+                        targetCtx.fillStyle = '#FFF9DB';
+                        targetCtx.fill();
+                        break;
+                    }
+                    case 'security': {
+                        targetCtx.fillStyle = '#FFFFFF';
+                        targetCtx.beginPath();
+                        targetCtx.moveTo(0, -s * 0.28);
+                        targetCtx.lineTo(s * 0.24, -s * 0.18);
+                        targetCtx.lineTo(s * 0.21, s * 0.08);
+                        targetCtx.quadraticCurveTo(0, s * 0.29, 0, s * 0.29);
+                        targetCtx.quadraticCurveTo(0, s * 0.29, -s * 0.21, s * 0.08);
+                        targetCtx.lineTo(-s * 0.24, -s * 0.18);
+                        targetCtx.closePath();
+                        targetCtx.fill();
+
+                        targetCtx.strokeStyle = '#119C6B';
+                        targetCtx.lineWidth = Math.max(2, s * 0.05);
+                        targetCtx.beginPath();
+                        targetCtx.moveTo(-s * 0.08, s * 0.01);
+                        targetCtx.lineTo(-s * 0.01, s * 0.08);
+                        targetCtx.lineTo(s * 0.10, -s * 0.06);
+                        targetCtx.stroke();
+                        break;
+                    }
+                    case 'browser': {
+                        const r = s * 0.27;
+                        targetCtx.strokeStyle = '#FFFFFF';
+                        targetCtx.lineWidth = Math.max(2, s * 0.05);
+                        targetCtx.beginPath();
+                        targetCtx.arc(0, 0, r, 0, Math.PI * 2);
+                        targetCtx.stroke();
+
+                        targetCtx.fillStyle = '#FF6B6B';
+                        targetCtx.beginPath();
+                        targetCtx.moveTo(0, -r * 0.65);
+                        targetCtx.lineTo(r * 0.25, 0);
+                        targetCtx.lineTo(-r * 0.25, 0);
+                        targetCtx.closePath();
+                        targetCtx.fill();
+
+                        targetCtx.fillStyle = '#E2E8F0';
+                        targetCtx.beginPath();
+                        targetCtx.moveTo(0, r * 0.65);
+                        targetCtx.lineTo(r * 0.25, 0);
+                        targetCtx.lineTo(-r * 0.25, 0);
+                        targetCtx.closePath();
+                        targetCtx.fill();
+                        break;
+                    }
+                    case 'phone': {
+                        targetCtx.strokeStyle = '#FFFFFF';
+                        targetCtx.lineWidth = Math.max(3.2, s * 0.08);
+                        targetCtx.beginPath();
+                        targetCtx.arc(0, 0, s * 0.19, -Math.PI * 0.78, -Math.PI * 0.22);
+                        targetCtx.stroke();
+
+                        targetCtx.fillStyle = '#FFFFFF';
+                        roundRect(targetCtx, -s * 0.22, -s * 0.12, s * 0.11, s * 0.24, s * 0.05);
+                        targetCtx.fill();
+                        roundRect(targetCtx, s * 0.11, -s * 0.12, s * 0.11, s * 0.24, s * 0.05);
+                        targetCtx.fill();
+                        break;
+                    }
+                    case 'calculator': {
+                        roundRect(targetCtx, -s * 0.23, -s * 0.26, s * 0.46, s * 0.52, s * 0.07);
+                        targetCtx.fillStyle = '#FFFFFF';
+                        targetCtx.fill();
+
+                        targetCtx.fillStyle = '#E35509';
+                        roundRect(targetCtx, -s * 0.15, -s * 0.18, s * 0.30, s * 0.11, s * 0.03);
+                        targetCtx.fill();
+
+                        const dotPositions = [
+                            [-0.10, 0.02], [0, 0.02], [0.10, 0.02],
+                            [-0.10, 0.13], [0, 0.13], [0.10, 0.13]
+                        ];
+                        for (const [dx, dy] of dotPositions) {
+                            targetCtx.beginPath();
+                            targetCtx.arc(s * dx, s * dy, s * 0.032, 0, Math.PI * 2);
+                            targetCtx.fill();
+                        }
+                        break;
+                    }
+                    case 'themes': {
+                        roundRect(targetCtx, -s * 0.24, -s * 0.22, s * 0.42, s * 0.18, s * 0.06);
+                        targetCtx.fillStyle = '#FFFFFF';
+                        targetCtx.fill();
+
+                        targetCtx.strokeStyle = '#FFFFFF';
+                        targetCtx.lineWidth = Math.max(2, s * 0.048);
+                        targetCtx.beginPath();
+                        targetCtx.moveTo(s * 0.18, -s * 0.13);
+                        targetCtx.lineTo(s * 0.25, -s * 0.13);
+                        targetCtx.lineTo(s * 0.25, s * 0.02);
+                        targetCtx.lineTo(0, s * 0.02);
+                        targetCtx.lineTo(0, s * 0.12);
+                        targetCtx.stroke();
+
+                        roundRect(targetCtx, -s * 0.04, s * 0.12, s * 0.08, s * 0.16, s * 0.03);
+                        targetCtx.fillStyle = '#FFFFFF';
+                        targetCtx.fill();
+                        break;
+                    }
+                    case 'store': {
+                        targetCtx.fillStyle = '#FFFFFF';
+                        targetCtx.beginPath();
+                        targetCtx.moveTo(-s * 0.17, -s * 0.24);
+                        targetCtx.lineTo(s * 0.21, 0);
+                        targetCtx.lineTo(-s * 0.17, s * 0.24);
+                        targetCtx.closePath();
+                        targetCtx.fill();
+                        break;
+                    }
+                    case 'recorder': {
+                        roundRect(targetCtx, -s * 0.10, -s * 0.25, s * 0.20, s * 0.33, s * 0.10);
+                        targetCtx.fillStyle = '#FFFFFF';
+                        targetCtx.fill();
+
+                        targetCtx.strokeStyle = '#FFFFFF';
+                        targetCtx.lineWidth = Math.max(2, s * 0.048);
+                        targetCtx.beginPath();
+                        targetCtx.arc(0, s * 0.03, s * 0.18, 0.15, Math.PI - 0.15);
+                        targetCtx.stroke();
+
+                        targetCtx.beginPath();
+                        targetCtx.moveTo(0, s * 0.21);
+                        targetCtx.lineTo(0, s * 0.28);
+                        targetCtx.stroke();
+                        break;
+                    }
+                    case 'compass': {
+                        const r = s * 0.26;
+                        targetCtx.strokeStyle = '#FFFFFF';
+                        targetCtx.lineWidth = Math.max(2, s * 0.048);
+                        targetCtx.beginPath();
+                        targetCtx.arc(0, 0, r, 0, Math.PI * 2);
+                        targetCtx.stroke();
+
+                        targetCtx.fillStyle = '#FF6B6B';
+                        targetCtx.beginPath();
+                        targetCtx.moveTo(0, -r * 0.62);
+                        targetCtx.lineTo(r * 0.22, 0);
+                        targetCtx.lineTo(-r * 0.22, 0);
+                        targetCtx.closePath();
+                        targetCtx.fill();
+
+                        targetCtx.fillStyle = '#FFFFFF';
+                        targetCtx.beginPath();
+                        targetCtx.moveTo(0, r * 0.62);
+                        targetCtx.lineTo(r * 0.22, 0);
+                        targetCtx.lineTo(-r * 0.22, 0);
+                        targetCtx.closePath();
+                        targetCtx.fill();
+                        break;
+                    }
+                    case 'scanner': {
+                        const b = s * 0.24;
+                        const arm = s * 0.10;
+                        targetCtx.strokeStyle = '#FFFFFF';
+                        targetCtx.lineWidth = Math.max(2.2, s * 0.052);
+                        targetCtx.beginPath();
+                        // Top-left
+                        targetCtx.moveTo(-b, -b + arm);
+                        targetCtx.lineTo(-b, -b);
+                        targetCtx.lineTo(-b + arm, -b);
+                        // Top-right
+                        targetCtx.moveTo(b - arm, -b);
+                        targetCtx.lineTo(b, -b);
+                        targetCtx.lineTo(b, -b + arm);
+                        // Bottom-right
+                        targetCtx.moveTo(b, b - arm);
+                        targetCtx.lineTo(b, b);
+                        targetCtx.lineTo(b - arm, b);
+                        // Bottom-left
+                        targetCtx.moveTo(-b + arm, b);
+                        targetCtx.lineTo(-b, b);
+                        targetCtx.lineTo(-b, b - arm);
+                        targetCtx.stroke();
+
+                        targetCtx.beginPath();
+                        targetCtx.moveTo(-b * 1.05, 0);
+                        targetCtx.lineTo(b * 1.05, 0);
+                        targetCtx.stroke();
+                        break;
+                    }
+                    case 'cloud':
+                    default: {
+                        targetCtx.fillStyle = '#FFFFFF';
+                        roundRect(targetCtx, -s * 0.27, -s * 0.02, s * 0.54, s * 0.22, s * 0.11);
+                        targetCtx.fill();
+                        targetCtx.beginPath();
+                        targetCtx.arc(-s * 0.08, -s * 0.05, s * 0.13, 0, Math.PI * 2);
+                        targetCtx.arc(s * 0.09, -s * 0.03, s * 0.11, 0, Math.PI * 2);
+                        targetCtx.fill();
+                        break;
+                    }
+                }
+
+                targetCtx.restore();
+            }
+
+            /**
+             * Draws the top status bar cleanly above all surfaces.
+             */
+            function drawStatusBar(targetCtx, w) {
+                targetCtx.save();
+                targetCtx.filter = 'none';
+
+                const topGrad = targetCtx.createLinearGradient(0, 0, 0, 44);
+                topGrad.addColorStop(0, 'rgba(6, 10, 18, 0.45)');
+                topGrad.addColorStop(1, 'rgba(6, 10, 18, 0)');
+                targetCtx.fillStyle = topGrad;
+                targetCtx.fillRect(0, 0, w, 44);
+
+                const pad = Math.max(18, w * 0.052);
+                targetCtx.fillStyle = '#FFFFFF';
+                targetCtx.font = '600 14px Inter, sans-serif';
+                targetCtx.textAlign = 'left';
+                targetCtx.textBaseline = 'middle';
+                targetCtx.fillText('18:50', pad, 21);
+
+                // Punch-hole camera cut-out
+                targetCtx.fillStyle = '#05070C';
+                targetCtx.beginPath();
+                targetCtx.arc(w * 0.5, 21, 6, 0, Math.PI * 2);
+                targetCtx.fill();
+
+                const rightX = w - pad;
+
+                // Battery (56%)
+                const batW = 24;
+                const batH = 12;
+                const batX = rightX - batW;
+                const batY = 15;
+                targetCtx.strokeStyle = 'rgba(255,255,255,0.88)';
+                targetCtx.lineWidth = 1.4;
+                roundRect(targetCtx, batX, batY, batW, batH, 3);
+                targetCtx.stroke();
+
+                targetCtx.fillStyle = '#FFFFFF';
+                roundRect(targetCtx, batX + 2, batY + 2, (batW - 4) * 0.56, batH - 4, 1.5);
+                targetCtx.fill();
+
+                targetCtx.fillStyle = 'rgba(255,255,255,0.88)';
+                targetCtx.fillRect(batX + batW + 1, 19, 2, 4);
+
+                // Signal bars
+                const sigX = batX - 36;
+                for (let i = 0; i < 4; i++) {
+                    const bh = 4 + i * 2.4;
+                    targetCtx.fillStyle = i < 3 ? '#FFFFFF' : 'rgba(255,255,255,0.35)';
+                    targetCtx.fillRect(sigX + i * 4.2, 26 - bh, 2.6, bh);
+                }
+
+                // Network speed
+                targetCtx.fillStyle = 'rgba(255,255,255,0.85)';
+                targetCtx.font = '500 9.5px Inter, sans-serif';
+                targetCtx.textAlign = 'right';
+                targetCtx.fillText('3,69 KB/s', sigX - 8, 21);
+
+                targetCtx.restore();
+            }
+
+            /**
+             * Renders the HyperOS 4 home screen with crisp vector icons and labels.
+             */
+            function drawHomeScreen(targetCtx, w, h, zoomFactor) {
+                targetCtx.save();
+                targetCtx.filter = 'none';
+
+                const bgGrad = targetCtx.createLinearGradient(0, 0, w * 0.85, h);
+                bgGrad.addColorStop(0, '#1B2647');
+                bgGrad.addColorStop(0.5, '#12192E');
+                bgGrad.addColorStop(1, '#090D18');
+                targetCtx.fillStyle = bgGrad;
+                targetCtx.fillRect(0, 0, w, h);
+
+                const orbA = targetCtx.createRadialGradient(w * 0.22, h * 0.22, 8, w * 0.22, h * 0.22, w * 0.55);
+                orbA.addColorStop(0, 'rgba(56, 189, 248, 0.22)');
+                orbA.addColorStop(1, 'rgba(56, 189, 248, 0)');
+                targetCtx.fillStyle = orbA;
+                targetCtx.fillRect(0, 0, w, h);
+
+                const orbB = targetCtx.createRadialGradient(w * 0.82, h * 0.72, 8, w * 0.82, h * 0.72, w * 0.6);
+                orbB.addColorStop(0, 'rgba(139, 92, 246, 0.20)');
+                orbB.addColorStop(1, 'rgba(139, 92, 246, 0)');
+                targetCtx.fillStyle = orbB;
+                targetCtx.fillRect(0, 0, w, h);
+
+                const scale = 1 - zoomFactor * 0.03;
+                targetCtx.save();
+                targetCtx.translate(w / 2, h / 2);
+                targetCtx.scale(scale, scale);
+                targetCtx.translate(-w / 2, -h / 2);
+
+                const sidePad = Math.max(20, Math.min(34, w * 0.062));
+                targetCtx.fillStyle = '#FFFFFF';
+                targetCtx.font = `700 ${Math.max(40, Math.min(54, Math.round(w * 0.125)))}px Inter, sans-serif`;
+                targetCtx.textAlign = 'left';
+                targetCtx.textBaseline = 'top';
+                targetCtx.fillText('18:50', sidePad, Math.max(54, h * 0.068));
+
+                targetCtx.fillStyle = 'rgba(255, 255, 255, 0.78)';
+                targetCtx.font = '500 13px Inter, sans-serif';
+                targetCtx.fillText('Dom, 13 de Dez  •  24°C  •  HyperOS 4', sidePad, Math.max(112, h * 0.136));
+
+                // Search bar pill
+                const searchY = Math.max(138, h * 0.168);
+                const searchW = w - sidePad * 2;
+                const searchH = 38;
+                roundRect(targetCtx, sidePad, searchY, searchW, searchH, 19);
+                targetCtx.fillStyle = 'rgba(255, 255, 255, 0.11)';
+                targetCtx.fill();
+                targetCtx.strokeStyle = 'rgba(255, 255, 255, 0.13)';
+                targetCtx.lineWidth = 1;
+                targetCtx.stroke();
+
+                targetCtx.fillStyle = 'rgba(255, 255, 255, 0.68)';
+                targetCtx.font = '400 13px Inter, sans-serif';
+                targetCtx.textBaseline = 'middle';
+                targetCtx.fillText('Pesquisar aplicações • HyperOS 4', sidePad + 16, searchY + searchH / 2);
+
+                // Dock glass backing
+                const dockPad = Math.max(14, sidePad * 0.55);
+                const dockW = w - dockPad * 2;
+                const dockH = Math.max(74, Math.min(88, h * 0.102));
+                const dockY = geom.bar.y - 16 - dockH;
+                roundRect(targetCtx, dockPad, dockY, dockW, dockH, 28);
+                targetCtx.fillStyle = 'rgba(255, 255, 255, 0.12)';
+                targetCtx.fill();
+                targetCtx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+                targetCtx.lineWidth = 1;
+                targetCtx.stroke();
+
+                // Grid & dock icons
+                for (const item of APP_CATALOG) {
+                    const rect = geom.gridMap.get(item.id) || geom.dockMap.get(item.id);
+                    if (!rect) continue;
+
+                    const activeInst = state.apps.find(a => a.def.id === item.id && a.progress > 0.14);
+                    if (activeInst) continue;
+
+                    const grad = targetCtx.createLinearGradient(rect.x, rect.y, rect.x, rect.y + rect.h);
+                    grad.addColorStop(0, item.c1);
+                    grad.addColorStop(1, item.c2);
+
+                    roundRect(targetCtx, rect.x, rect.y, rect.w, rect.h, geom.iconRadius);
+                    targetCtx.fillStyle = grad;
+                    targetCtx.fill();
+
+                    drawGlyph(targetCtx, item.glyph, rect.cx, rect.cy, rect.w);
+
+                    if (!rect.isDock) {
+                        targetCtx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+                        targetCtx.font = '500 10.5px Inter, sans-serif';
+                        targetCtx.textAlign = 'center';
+                        targetCtx.textBaseline = 'top';
+                        targetCtx.fillText(item.label, rect.cx, rect.y + rect.h + 4);
+                    }
+                }
+
+                targetCtx.restore();
+
+                // Bottom gesture indicator
+                roundRect(targetCtx, geom.bar.x, geom.bar.y, geom.bar.w, geom.bar.h, geom.bar.h / 2);
+                targetCtx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+                targetCtx.fill();
+
+                targetCtx.restore();
+            }
+
+            /**
+             * Draws the full-screen/morphing UI inside an open app, including the Configurações lab.
+             */
+            function drawAppInterior(targetCtx, inst, boxX, boxY, boxW, boxH, clipRadius) {
+                const def = inst.def;
+                targetCtx.save();
+                roundRect(targetCtx, boxX, boxY, boxW, boxH, Math.max(0, clipRadius));
+                targetCtx.clip();
+
+                if (def.glyph === 'settings') {
+                    targetCtx.fillStyle = '#0E1320';
+                    targetCtx.fillRect(boxX, boxY, boxW, boxH);
+
+                    const pad = Math.max(18, boxW * 0.055);
+                    const titleY = boxY + Math.max(56, boxH * 0.072);
+
+                    targetCtx.fillStyle = '#FFFFFF';
+                    targetCtx.font = '700 24px Inter, sans-serif';
+                    targetCtx.textAlign = 'left';
+                    targetCtx.textBaseline = 'top';
+                    targetCtx.fillText('Configurações', pad, titleY);
+
+                    targetCtx.fillStyle = 'rgba(255,255,255,0.58)';
+                    targetCtx.font = '400 12.5px Inter, sans-serif';
+                    targetCtx.fillText('HyperOS 4 • Física de Transição & Blur', pad, titleY + 32);
+
+                    geom.controls = [];
+                    let y = titleY + 66;
+                    const cardW = boxW - pad * 2;
+
+                    // Speed card (1.0x, 0.5x, 0.2x Lento)
+                    const speedH = 84;
+                    roundRect(targetCtx, pad, y, cardW, speedH, 18);
+                    targetCtx.fillStyle = 'rgba(255,255,255,0.06)';
+                    targetCtx.fill();
+
+                    targetCtx.fillStyle = '#E2E8F0';
+                    targetCtx.font = '600 13.5px Inter, sans-serif';
+                    targetCtx.fillText('Velocidade da Animação', pad + 14, y + 12);
+
+                    const speeds = [
+                        { label: '1.0x Normal', val: 1.0 },
+                        { label: '0.5x', val: 0.5 },
+                        { label: '0.2x Lento', val: 0.2 }
+                    ];
+                    const gap = 8;
+                    const btnW = (cardW - 28 - gap * 2) / 3;
+                    const btnH = 34;
+                    const btnY = y + 38;
+
+                    speeds.forEach((sObj, idx) => {
+                        const bx = pad + 14 + idx * (btnW + gap);
+                        const selected = Math.abs(state.speed - sObj.val) < 0.02;
+                        roundRect(targetCtx, bx, btnY, btnW, btnH, 10);
+                        targetCtx.fillStyle = selected ? '#16B3E3' : 'rgba(255,255,255,0.08)';
+                        targetCtx.fill();
+
+                        targetCtx.fillStyle = selected ? '#051018' : '#CBD5E1';
+                        targetCtx.font = '600 11.5px Inter, sans-serif';
+                        targetCtx.textAlign = 'center';
+                        targetCtx.textBaseline = 'middle';
+                        targetCtx.fillText(sObj.label, bx + btnW / 2, btnY + btnH / 2);
+
+                        geom.controls.push({
+                            kind: 'speed',
+                            val: sObj.val,
+                            x: bx,
+                            y: btnY,
+                            w: btnW,
+                            h: btnH
+                        });
+                    });
+
+                    y += speedH + 10;
+
+                    function addSlider(title, valText, norm, minV, maxV, propKey) {
+                        const rowH = 58;
+                        roundRect(targetCtx, pad, y, cardW, rowH, 16);
+                        targetCtx.fillStyle = 'rgba(255,255,255,0.06)';
+                        targetCtx.fill();
+
+                        targetCtx.textAlign = 'left';
+                        targetCtx.textBaseline = 'top';
+                        targetCtx.fillStyle = '#E2E8F0';
+                        targetCtx.font = '500 13px Inter, sans-serif';
+                        targetCtx.fillText(title, pad + 14, y + 10);
+
+                        targetCtx.textAlign = 'right';
+                        targetCtx.fillStyle = '#38E4FF';
+                        targetCtx.font = '600 12.5px Inter, sans-serif';
+                        targetCtx.fillText(valText, pad + cardW - 14, y + 10);
+
+                        const trackX = pad + 14;
+                        const trackY = y + 38;
+                        const trackW = cardW - 28;
+                        const clamped = Math.max(0, Math.min(1, norm));
+
+                        roundRect(targetCtx, trackX, trackY - 2.5, trackW, 5, 2.5);
+                        targetCtx.fillStyle = 'rgba(255,255,255,0.16)';
+                        targetCtx.fill();
+
+                        roundRect(targetCtx, trackX, trackY - 2.5, trackW * clamped, 5, 2.5);
+                        targetCtx.fillStyle = '#38E4FF';
+                        targetCtx.fill();
+
+                        targetCtx.beginPath();
+                        targetCtx.arc(trackX + trackW * clamped, trackY, 8, 0, Math.PI * 2);
+                        targetCtx.fillStyle = '#FFFFFF';
+                        targetCtx.fill();
+
+                        geom.controls.push({
+                            kind: 'slider',
+                            prop: propKey,
+                            min: minV,
+                            max: maxV,
+                            x: trackX - 8,
+                            y: trackY - 16,
+                            w: trackW + 16,
+                            h: 32,
+                            trackX,
+                            trackW
+                        });
+
+                        y += rowH + 9;
+                    }
+
+                    addSlider(
+                        'Alongamento Vertical',
+                        `${Math.round(state.stretchAmount * 100)}%`,
+                        state.stretchAmount / 1.8,
+                        0,
+                        1.8,
+                        'stretchAmount'
+                    );
+
+                    addSlider(
+                        'Blur do Fundo',
+                        `${Math.round(state.maxBlur)} px`,
+                        state.maxBlur / 44,
+                        0,
+                        44,
+                        'maxBlur'
+                    );
+
+                    addSlider(
+                        'Rigidez da Mola',
+                        `${Math.round(state.stiffness)} N/m`,
+                        (state.stiffness - 120) / (520 - 120),
+                        120,
+                        520,
+                        'stiffness'
+                    );
+
+                    addSlider(
+                        'Atraso ao Fechar',
+                        `${Math.round(state.closeStretchDelay * 100)}%`,
+                        state.closeStretchDelay / 0.85,
+                        0,
+                        0.85,
+                        'closeStretchDelay'
+                    );
+
+                    // Animation corner roundness ("Bordas da Animação" 0%..150% + quick presets)
+                    const borderH = 82;
+                    roundRect(targetCtx, pad, y, cardW, borderH, 16);
+                    targetCtx.fillStyle = 'rgba(255,255,255,0.06)';
+                    targetCtx.fill();
+
+                    targetCtx.textAlign = 'left';
+                    targetCtx.textBaseline = 'top';
+                    targetCtx.fillStyle = '#E2E8F0';
+                    targetCtx.font = '500 13px Inter, sans-serif';
+                    targetCtx.fillText('Bordas da Animação', pad + 14, y + 9);
+
+                    targetCtx.textAlign = 'right';
+                    targetCtx.fillStyle = '#38E4FF';
+                    targetCtx.font = '600 12.5px Inter, sans-serif';
+                    targetCtx.fillText(`${Math.round(state.borderRoundness * 100)}%`, pad + cardW - 14, y + 9);
+
+                    const bTrackX = pad + 14;
+                    const bTrackY = y + 32;
+                    const bTrackW = cardW - 28;
+                    const bNorm = Math.max(0, Math.min(1, state.borderRoundness / 1.5));
+
+                    roundRect(targetCtx, bTrackX, bTrackY - 2.5, bTrackW, 5, 2.5);
+                    targetCtx.fillStyle = 'rgba(255,255,255,0.16)';
+                    targetCtx.fill();
+
+                    roundRect(targetCtx, bTrackX, bTrackY - 2.5, bTrackW * bNorm, 5, 2.5);
+                    targetCtx.fillStyle = '#38E4FF';
+                    targetCtx.fill();
+
+                    targetCtx.beginPath();
+                    targetCtx.arc(bTrackX + bTrackW * bNorm, bTrackY, 7.5, 0, Math.PI * 2);
+                    targetCtx.fillStyle = '#FFFFFF';
+                    targetCtx.fill();
+
+                    geom.controls.push({
+                        kind: 'slider',
+                        prop: 'borderRoundness',
+                        min: 0,
+                        max: 1.5,
+                        x: bTrackX - 8,
+                        y: bTrackY - 15,
+                        w: bTrackW + 16,
+                        h: 30,
+                        trackX: bTrackX,
+                        trackW: bTrackW
+                    });
+
+                    const presets = [
+                        { label: 'Mais Quadradas', val: 0.2 },
+                        { label: 'Padrão', val: 1.0 },
+                        { label: 'Mais Arredondadas', val: 1.5 }
+                    ];
+                    const pGap = 6;
+                    const pBtnW = (cardW - 28 - pGap * 2) / 3;
+                    const pBtnH = 24;
+                    const pBtnY = y + 48;
+
+                    presets.forEach((pObj, idx) => {
+                        const px = pad + 14 + idx * (pBtnW + pGap);
+                        const activePreset = Math.abs(state.borderRoundness - pObj.val) < 0.08;
+                        roundRect(targetCtx, px, pBtnY, pBtnW, pBtnH, 8);
+                        targetCtx.fillStyle = activePreset ? 'rgba(56, 228, 255, 0.24)' : 'rgba(255,255,255,0.08)';
+                        targetCtx.fill();
+
+                        targetCtx.fillStyle = activePreset ? '#38E4FF' : '#CBD5E1';
+                        targetCtx.font = '600 9.8px Inter, sans-serif';
+                        targetCtx.textAlign = 'center';
+                        targetCtx.textBaseline = 'middle';
+                        targetCtx.fillText(pObj.label, px + pBtnW / 2, pBtnY + pBtnH / 2);
+
+                        geom.controls.push({
+                            kind: 'borderPreset',
+                            val: pObj.val,
+                            x: px,
+                            y: pBtnY,
+                            w: pBtnW,
+                            h: pBtnH
+                        });
+                    });
+
+                    y += borderH + 9;
+
+                    // OriginOS quick-switch toggle ("Troca Rápida OriginOS")
+                    const togH = 52;
+                    roundRect(targetCtx, pad, y, cardW, togH, 16);
+                    targetCtx.fillStyle = 'rgba(255,255,255,0.06)';
+                    targetCtx.fill();
+
+                    targetCtx.textAlign = 'left';
+                    targetCtx.textBaseline = 'middle';
+                    targetCtx.fillStyle = '#E2E8F0';
+                    targetCtx.font = '500 13px Inter, sans-serif';
+                    targetCtx.fillText('Troca Rápida OriginOS', pad + 14, y + togH / 2);
+
+                    const swW = 46;
+                    const swH = 26;
+                    const swX = pad + cardW - swW - 14;
+                    const swY = y + (togH - swH) / 2;
+                    roundRect(targetCtx, swX, swY, swW, swH, swH / 2);
+                    targetCtx.fillStyle = state.originSwitch ? '#38D9A9' : 'rgba(255,255,255,0.2)';
+                    targetCtx.fill();
+
+                    const knobX = state.originSwitch ? swX + swW - swH / 2 : swX + swH / 2;
+                    targetCtx.beginPath();
+                    targetCtx.arc(knobX, swY + swH / 2, 10, 0, Math.PI * 2);
+                    targetCtx.fillStyle = '#FFFFFF';
+                    targetCtx.fill();
+
+                    geom.controls.push({
+                        kind: 'toggle',
+                        prop: 'originSwitch',
+                        x: swX - 6,
+                        y: swY - 6,
+                        w: swW + 12,
+                        h: swH + 12
+                    });
+
+                    y += togH + 10;
+
+                    // Quick Carteira test button ("Testar Carteira")
+                    const testH = 44;
+                    roundRect(targetCtx, pad, y, cardW, testH, 14);
+                    targetCtx.fillStyle = '#38E4FF';
+                    targetCtx.fill();
+
+                    targetCtx.fillStyle = '#051218';
+                    targetCtx.font = '700 13.5px Inter, sans-serif';
+                    targetCtx.textAlign = 'center';
+                    targetCtx.textBaseline = 'middle';
+                    targetCtx.fillText('Testar Carteira', pad + cardW / 2, y + testH / 2);
+
+                    geom.controls.push({
+                        kind: 'testWallet',
+                        x: pad,
+                        y,
+                        w: cardW,
+                        h: testH
+                    });
+                } else {
+                    // Clean themed surface for Carteira and other apps with zero clipped text
+                    targetCtx.fillStyle = '#0D1321';
+                    targetCtx.fillRect(boxX, boxY, boxW, boxH);
+
+                    const hdrH = Math.max(154, Math.min(210, boxH * 0.24));
+                    const hdrGrad = targetCtx.createLinearGradient(boxX, boxY, boxX + boxW, boxY + hdrH);
+                    hdrGrad.addColorStop(0, def.c1);
+                    hdrGrad.addColorStop(1, def.c2);
+                    targetCtx.fillStyle = hdrGrad;
+                    targetCtx.fillRect(boxX, boxY, boxW, hdrH);
+
+                    const pad = Math.max(20, boxW * 0.055);
+                    targetCtx.fillStyle = '#FFFFFF';
+                    targetCtx.font = '700 24px Inter, sans-serif';
+                    targetCtx.textAlign = 'left';
+                    targetCtx.textBaseline = 'top';
+                    targetCtx.fillText(def.label, pad, boxY + 56);
+
+                    targetCtx.fillStyle = 'rgba(255,255,255,0.88)';
+                    targetCtx.font = '400 12.5px Inter, sans-serif';
+                    const subMsg = state.originSwitch
+                        ? 'Toque no ecrã, noutro ícone ou na barra inferior'
+                        : 'Arraste ou toque na barra inferior para fechar';
+                    targetCtx.fillText(subMsg, pad, boxY + 90);
+
+                    const cardY = boxY + hdrH + 22;
+                    const cardH = 114;
+                    roundRect(targetCtx, pad, cardY, boxW - pad * 2, cardH, 20);
+                    targetCtx.fillStyle = 'rgba(255,255,255,0.07)';
+                    targetCtx.fill();
+
+                    targetCtx.fillStyle = '#FFFFFF';
+                    targetCtx.font = '600 16px Inter, sans-serif';
+                    targetCtx.fillText(
+                        def.glyph === 'wallet' ? 'Cartão HyperOS Pay •••• 4829' : `${def.label} • HyperOS 4`,
+                        pad + 18,
+                        cardY + 20
+                    );
+
+                    targetCtx.fillStyle = 'rgba(255,255,255,0.62)';
+                    targetCtx.font = '400 13px Inter, sans-serif';
+                    targetCtx.fillText('Animação vetorial com blur e alongamento vertical', pad + 18, cardY + 50);
+                }
+
+                targetCtx.restore();
+            }
+
+            /**
+             * Draws a morphing app instance with plump downward capsule stretch anchored near top on open,
+             * delayed downward capsule elongation during close, and dock vs. grid corner radius rules.
+             */
+            function drawAppInstance(targetCtx, inst) {
+                const p = Math.max(0, Math.min(1.03, inst.progress));
+                if (p <= 0.0005) return;
+
+                const isClosing = inst.velocity < -0.02 || inst.targetProgress < 0.5;
+                const isDockApp = Boolean(inst.rect && inst.rect.isDock);
+                const anchorTop = !isDockApp;
+
+                const eased = p < 1
+                    ? 1 - Math.pow(1 - Math.min(1, p), 2.15)
+                    : 1 + (p - 1) * 0.35;
+
+                let stretchWave = 0;
+                if (!isClosing) {
+                    if (p < 0.72) {
+                        const t = p / 0.72;
+                        stretchWave = Math.sin(t * Math.PI) * Math.pow(1 - t * 0.35, 1.2);
+                    }
+                } else {
+                    const closeProg = 1 - Math.min(1, p); // 0 full screen -> 1 home icon
+                    const startDelay = state.closeStretchDelay;
+                    if (closeProg > startDelay) {
+                        const span = Math.max(0.1, 1 - startDelay);
+                        const localT = Math.min(1, (closeProg - startDelay) / span);
+                        stretchWave = Math.sin(localT * Math.PI * 0.92);
+                    }
+                }
+
+                const stretchFactor = 1 + stretchWave * 0.78 * state.stretchAmount;
+
+                const dScale = state.drag.instance === inst
+                    ? Math.max(0.78, 1 - Math.max(0, -state.drag.offsetY) / 900)
+                    : 1;
+                const dOffX = state.drag.instance === inst ? state.drag.offsetX * 0.42 : 0;
+                const dOffY = state.drag.instance === inst ? state.drag.offsetY * 0.42 : 0;
+
+                const curW = (inst.rect.w + (state.width - inst.rect.w) * eased) * dScale;
+                const curH = (inst.rect.h + (state.height - inst.rect.h) * eased) * dScale;
+                const cx = inst.rect.cx + (state.width / 2 - inst.rect.cx) * eased + dOffX;
+                const cy = inst.rect.cy + (state.height / 2 - inst.rect.cy) * eased + dOffY;
+
+                const rad = computeAppCornerRadius(inst, eased, isDockApp);
+
+                targetCtx.save();
+                targetCtx.filter = 'none';
+
+                const bounds = traceDownwardCapsule(
+                    targetCtx,
+                    cx,
+                    cy,
+                    curW,
+                    curH,
+                    rad,
+                    stretchFactor,
+                    anchorTop,
+                    isDockApp
+                );
+
+                const bgGrad = targetCtx.createLinearGradient(bounds.left, bounds.top, bounds.left, bounds.bottom);
+                bgGrad.addColorStop(0, inst.def.c1);
+                bgGrad.addColorStop(1, inst.def.c2);
+                targetCtx.fillStyle = bgGrad;
+                targetCtx.fill();
+
+                // Glyph stays positioned near upper section of capsule during elongation
+                const glyphAlpha = Math.max(0, 1 - Math.pow(Math.min(1, eased * 2.2), 1.4));
+                if (glyphAlpha > 0.02) {
+                    targetCtx.save();
+                    targetCtx.globalAlpha = glyphAlpha;
+                    const gy = anchorTop
+                        ? bounds.top + Math.min(bounds.height * 0.5, Math.max(inst.rect.h * 0.52, bounds.height * 0.28))
+                        : bounds.bottom - Math.min(bounds.height * 0.5, Math.max(inst.rect.h * 0.52, bounds.height * 0.28));
+                    drawGlyph(targetCtx, inst.def.glyph, cx, gy, inst.rect.w);
+                    targetCtx.restore();
+                }
+
+                // App interior fades in smoothly as window opens
+                const bodyAlpha = Math.max(0, Math.min(1, (eased - 0.52) / 0.44));
+                if (bodyAlpha > 0.01 && p > 0.55) {
+                    targetCtx.save();
+                    targetCtx.globalAlpha = bodyAlpha;
+                    const boxW = Math.min(state.width, bounds.width);
+                    const boxH = Math.min(state.height, bounds.height);
+                    const boxX = cx - boxW / 2;
+                    const boxY = anchorTop ? bounds.top : bounds.bottom - boxH;
+                    drawAppInterior(targetCtx, inst, boxX, boxY, boxW, boxH, rad);
+                    targetCtx.restore();
+                }
+
+                // Bottom gesture pill
+                if (p > 0.45) {
+                    roundRect(targetCtx, geom.bar.x, geom.bar.y, geom.bar.w, geom.bar.h, geom.bar.h / 2);
+                    targetCtx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+                    targetCtx.fill();
+                }
+
+                targetCtx.restore();
+            }
+
+            /**
+             * Updates offscreen blur canvas only when active Gaussian blur is needed.
+             */
+            function renderBlurredHome(targetCtx, w, h, blurPx, zoomFactor) {
+                if (!blurCtx || w <= 0 || h <= 0) {
+                    drawHomeScreen(targetCtx, w, h, zoomFactor);
+                    return false;
+                }
+
+                const bw = Math.max(2, Math.round(w * 0.5));
+                const bh = Math.max(2, Math.round(h * 0.5));
+
+                if (blurCanvas.width !== bw || blurCanvas.height !== bh) {
+                    blurCanvas.width = bw;
+                    blurCanvas.height = bh;
+                }
+
+                blurCtx.save();
+                blurCtx.setTransform(1, 0, 0, 1, 0, 0);
+                blurCtx.filter = 'none';
+                blurCtx.scale(bw / w, bh / h);
+                drawHomeScreen(blurCtx, w, h, 1);
+                blurCtx.restore();
+
+                if (blurCanvas.width < 2 || blurCanvas.height < 2) {
+                    drawHomeScreen(targetCtx, w, h, zoomFactor);
+                    return false;
+                }
+
+                targetCtx.save();
+                targetCtx.filter = `blur(${blurPx.toFixed(1)}px)`;
+                const bleed = blurPx * 1.3;
+                targetCtx.drawImage(
+                    blurCanvas,
+                    0,
+                    0,
+                    blurCanvas.width,
+                    blurCanvas.height,
+                    -bleed,
+                    -bleed,
+                    w + bleed * 2,
+                    h + bleed * 2
+                );
+                targetCtx.filter = 'none';
+                targetCtx.fillStyle = `rgba(5, 9, 18, ${Math.min(0.32, (blurPx / 44) * 0.28)})`;
+                targetCtx.fillRect(0, 0, w, h);
+                targetCtx.restore();
+                return true;
+            }
+
+            /**
+             * Renders the complete frame at native high-DPI resolution.
+             */
+            function render() {
+                if (!ctx) return;
+
+                syncViewport();
+                const w = state.width;
+                const h = state.height;
+
+                ctx.save();
+                ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
+                ctx.filter = 'none';
+                ctx.fillStyle = '#080C16';
+                ctx.fillRect(0, 0, w, h);
+
+                let maxP = 0;
+                for (const inst of state.apps) {
+                    if (inst.progress > maxP) maxP = inst.progress;
+                }
+                maxP = Math.max(0, Math.min(1, maxP));
+
+                const moving = maxP > 0.001 || state.drag.active || Math.abs(state.drag.offsetY) > 0.1;
+                const blurPx = moving ? Math.pow(maxP, 0.65) * state.maxBlur : 0;
+
+                if (blurPx > 0.25) {
+                    renderBlurredHome(ctx, w, h, blurPx, maxP);
+                } else {
+                    // Crisp direct native-DPR rendering when idle or blur is 0
+                    ctx.filter = 'none';
+                    drawHomeScreen(ctx, w, h, moving ? maxP : 0);
+                }
+
+                if (state.apps.length > 0) {
+                    const sorted = state.apps.slice().sort((a, b) => a.z - b.z);
+                    for (const inst of sorted) {
+                        if (inst.progress > 0.0005) {
+                            drawAppInstance(ctx, inst);
+                        }
+                    }
+                }
+
+                drawStatusBar(ctx, w);
+                ctx.restore();
+            }
+
+            /**
+             * Advances physics springs for active apps and gesture drag relaxation.
+             */
+            function stepPhysics(rawDt) {
+                const dt = Math.min(0.05, Math.max(0.001, rawDt)) * state.speed;
+
+                if (!state.drag.active) {
+                    const k = 220;
+                    const c = 22;
+                    const ax = -k * state.drag.offsetX - c * state.drag.velX;
+                    const ay = -k * state.drag.offsetY - c * state.drag.velY;
+                    const gDt = Math.min(0.04, rawDt);
+                    state.drag.velX += ax * gDt;
+                    state.drag.velY += ay * gDt;
+                    state.drag.offsetX += state.drag.velX * gDt;
+                    state.drag.offsetY += state.drag.velY * gDt;
+
+                    if (Math.hypot(state.drag.offsetX, state.drag.offsetY) < 0.08 &&
+                        Math.hypot(state.drag.velX, state.drag.velY) < 0.15) {
+                        state.drag.offsetX = 0;
+                        state.drag.offsetY = 0;
+                        state.drag.velX = 0;
+                        state.drag.velY = 0;
+                    }
+                }
+
+                for (let i = state.apps.length - 1; i >= 0; i--) {
+                    const inst = state.apps[i];
+                    const steps = 3;
+                    const hStep = dt / steps;
+
+                    for (let s = 0; s < steps; s++) {
+                        const closing = inst.targetProgress < 0.5;
+                        const kEff = closing ? state.stiffness * 0.92 : state.stiffness;
+                        const cEff = closing ? state.damping * 1.06 : state.damping * 0.94;
+                        const disp = inst.progress - inst.targetProgress;
+                        const acc = -kEff * disp - cEff * inst.velocity;
+
+                        inst.velocity += acc * hStep;
+                        inst.progress += inst.velocity * hStep;
+                    }
+
+                    if (inst.targetProgress >= 1) {
+                        if (inst.progress > 1.02) {
+                            inst.progress = 1.02;
+                            if (inst.velocity > 0) inst.velocity *= 0.4;
+                        }
+                        if (Math.abs(1 - inst.progress) < 0.0012 && Math.abs(inst.velocity) < 0.008) {
+                            inst.progress = 1;
+                            inst.velocity = 0;
+                        }
+                    } else {
+                        if (inst.progress <= 0.0015) {
+                            inst.progress = 0;
+                            inst.velocity = 0;
+                            state.apps.splice(i, 1);
+                        }
+                    }
+                }
+            }
+
+            /**
+             * Launches or reopens an app from its grid/dock icon while smoothly minimizing previous apps (OriginOS style).
+             */
+            function launchApp(appId) {
+                const def = APP_CATALOG.find(item => item.id === appId);
+                if (!def) return;
+
+                const rect = geom.gridMap.get(appId) || geom.dockMap.get(appId) || {
+                    x: state.width / 2 - 30,
+                    y: state.height / 2 - 30,
+                    w: 60,
+                    h: 60,
+                    cx: state.width / 2,
+                    cy: state.height / 2,
+                    isDock: false
+                };
+
+                // Smoothly begin minimizing other open/animating apps so switching feels interruptible and fluid
+                for (const other of state.apps) {
+                    if (other.def.id !== appId && other.targetProgress > 0.25) {
+                        other.targetProgress = 0;
+                        if (other.velocity > -1.4) {
+                            other.velocity = -1.4;
+                        }
+                    }
+                }
+
+                let existing = state.apps.find(a => a.def.id === appId);
+                if (existing) {
+                    existing.rect = { ...rect };
+                    existing.targetProgress = 1;
+                    existing.velocity = Math.max(existing.velocity, 3.4);
+                    existing.z = ++state.nextZ;
+                    return;
+                }
+
+                state.apps.push({
+                    def,
+                    rect: { ...rect },
+                    progress: 0.01,
+                    targetProgress: 1.0,
+                    velocity: 4.3,
+                    z: ++state.nextZ
+                });
+            }
+
+            /**
+             * Smoothly closes an app instance with spring physics.
+             */
+            function closeApp(inst, impulse = -1.9) {
+                if (!inst) return;
+                inst.targetProgress = 0;
+                if (inst.velocity > impulse) {
+                    inst.velocity = impulse;
+                }
+            }
+
+            /**
+             * Finds a tapped home screen icon.
+             */
+            function findTappedIcon(x, y) {
+                for (const item of APP_CATALOG) {
+                    const r = geom.gridMap.get(item.id) || geom.dockMap.get(item.id);
+                    if (!r) continue;
+                    const pad = 6;
+                    if (
+                        x >= r.x - pad &&
+                        x <= r.x + r.w + pad &&
+                        y >= r.y - pad &&
+                        y <= r.y + r.h + pad + (r.isDock ? 0 : 14)
+                    ) {
+                        return item.id;
+                    }
+                }
+                return null;
+            }
+
+            /**
+             * Handles clicks and drags on controls inside Configurações.
+             */
+            function applySettingsControl(x, y, isDrag) {
+                for (const ctrl of geom.controls) {
+                    if (x >= ctrl.x && x <= ctrl.x + ctrl.w && y >= ctrl.y && y <= ctrl.y + ctrl.h) {
+                        if (ctrl.kind === 'speed' && !isDrag) {
+                            state.speed = ctrl.val;
+                            return ctrl;
+                        }
+                        if (ctrl.kind === 'borderPreset' && !isDrag) {
+                            state.borderRoundness = ctrl.val;
+                            return ctrl;
+                        }
+                        if (ctrl.kind === 'toggle' && !isDrag) {
+                            state[ctrl.prop] = !state[ctrl.prop];
+                            return ctrl;
+                        }
+                        if (ctrl.kind === 'testWallet' && !isDrag) {
+                            launchApp('wallet');
+                            return ctrl;
+                        }
+                        if (ctrl.kind === 'slider') {
+                            const ratio = Math.max(0, Math.min(1, (x - ctrl.trackX) / Math.max(1, ctrl.trackW)));
+                            state[ctrl.prop] = ctrl.min + ratio * (ctrl.max - ctrl.min);
+                            return ctrl;
+                        }
+                    }
+                }
+                return null;
+            }
+
+            function getTopApp() {
+                if (state.apps.length === 0) return null;
+                const sorted = state.apps.slice().sort((a, b) => b.z - a.z);
+                return sorted[0];
+            }
+
+            function toLocalPoint(e) {
+                const rect = canvas.getBoundingClientRect();
+                return {
+                    x: e.clientX - rect.left,
+                    y: e.clientY - rect.top
+                };
+            }
+
+            function handlePointerDown(e) {
+                if (!canvas) return;
+                if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+                const pt = toLocalPoint(e);
+                const top = getTopApp();
+
+                state.pointer = {
+                    active: true,
+                    id: e.pointerId,
+                    startX: pt.x,
+                    startY: pt.y,
+                    lastX: pt.x,
+                    lastY: pt.y,
+                    startTime: performance.now(),
+                    moved: false,
+                    controlHit: null
+                };
+
+                const nearBar = top && top.progress > 0.35 &&
+                    pt.y >= geom.bar.y - 34 && pt.y <= state.height;
+
+                if (nearBar) {
+                    state.drag.active = true;
+                    state.drag.instance = top;
+                    state.drag.startX = pt.x;
+                    state.drag.startY = pt.y;
+                    return;
+                }
+
+                if (top && top.def.glyph === 'settings' && top.progress > 0.85) {
+                    const hit = applySettingsControl(pt.x, pt.y, false);
+                    if (hit) {
+                        state.pointer.controlHit = hit;
+                    }
+                }
+            }
+
+            function handlePointerMove(e) {
+                if (!state.pointer.active) return;
+                const pt = toLocalPoint(e);
+                state.pointer.lastX = pt.x;
+                state.pointer.lastY = pt.y;
+
+                if (Math.hypot(pt.x - state.pointer.startX, pt.y - state.pointer.startY) > 6) {
+                    state.pointer.moved = true;
+                }
+
+                if (state.drag.active && state.drag.instance) {
+                    state.drag.offsetX = pt.x - state.drag.startX;
+                    state.drag.offsetY = pt.y - state.drag.startY;
+                    const pullUp = Math.max(0, state.drag.startY - pt.y);
+                    if (pullUp > 8) {
+                        const scrub = Math.min(0.65, pullUp / 280);
+                        state.drag.instance.targetProgress = 1 - scrub;
+                    }
+                    return;
+                }
+
+                if (state.pointer.controlHit && state.pointer.controlHit.kind === 'slider') {
+                    const ctrl = state.pointer.controlHit;
+                    const ratio = Math.max(0, Math.min(1, (pt.x - ctrl.trackX) / Math.max(1, ctrl.trackW)));
+                    state[ctrl.prop] = ctrl.min + ratio * (ctrl.max - ctrl.min);
+                }
+            }
+
+            function handlePointerUp(e) {
+                if (!state.pointer.active) return;
+                const pt = toLocalPoint(e);
+                const info = state.pointer;
+                state.pointer = {
+                    active: false,
+                    id: null,
+                    startX: 0,
+                    startY: 0,
+                    lastX: 0,
+                    lastY: 0,
+                    startTime: 0,
+                    moved: false,
+                    controlHit: null
+                };
+
+                if (state.drag.active) {
+                    const inst = state.drag.instance;
+                    const pullUp = Math.max(0, state.drag.startY - pt.y);
+                    const elapsed = Math.max(0.016, (performance.now() - info.startTime) / 1000);
+                    const upVel = pullUp / elapsed;
+
+                    state.drag.active = false;
+                    state.drag.instance = null;
+
+                    if (inst) {
+                        if (!info.moved || pullUp > 46 || upVel > 250) {
+                            closeApp(inst, -2.2);
+                        } else {
+                            inst.targetProgress = 1;
+                            inst.velocity = Math.max(inst.velocity, 1.8);
+                        }
+                    }
+                    return;
+                }
+
+                if (info.controlHit) {
+                    return;
+                }
+
+                if (!info.moved) {
+                    const top = getTopApp();
+                    const tappedId = findTappedIcon(pt.x, pt.y);
+
+                    if (tappedId) {
+                        launchApp(tappedId);
+                        return;
+                    }
+
+                    // OriginOS quick close without bottom bar when tapping inside an open app
+                    if (top && top.progress > 0.65 && top.def.glyph !== 'settings' && state.originSwitch) {
+                        closeApp(top, -2.0);
+                    }
+                }
+            }
+
+            function handleResize() {
+                syncViewport();
+                render();
+            }
+
+            if (canvas) {
+                canvas.addEventListener('pointerdown', handlePointerDown, { passive: true });
+                window.addEventListener('pointermove', handlePointerMove, { passive: true });
+                window.addEventListener('pointerup', handlePointerUp, { passive: true });
+                window.addEventListener('pointercancel', handlePointerUp, { passive: true });
+            }
+
+            window.addEventListener('resize', handleResize, { passive: true });
+            window.addEventListener('orientationchange', handleResize, { passive: true });
+
+            if (typeof ResizeObserver === 'function' && canvas) {
+                const observer = new ResizeObserver(() => handleResize());
+                observer.observe(canvas);
+            }
+
+            function loop(timestamp) {
+                if (!state.lastTime) state.lastTime = timestamp;
+                const dt = (timestamp - state.lastTime) / 1000;
+                state.lastTime = timestamp;
+
+                stepPhysics(dt);
+                render();
+
+                window.requestAnimationFrame(loop);
+            }
+
+            // Immediate crisp initial paint + animation loop
+            syncViewport();
+            render();
+            state.lastTime = performance.now();
+            window.requestAnimationFrame(loop);
+        })();
+    </script>
+</body>
+</html>
